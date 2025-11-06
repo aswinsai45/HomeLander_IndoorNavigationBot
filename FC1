@@ -1,0 +1,670 @@
+# -- coding: utf-8 --
+import RPi.GPIO as GPIO
+import time
+import math
+import numpy as np
+import heapq
+from smbus2 import SMBus
+from collections import deque
+from PIL import Image, ImageDraw
+import sys
+
+# ==============================================================================
+# 0. CONFIGURATION CONSTANTS (CRITICAL: UPDATE AFTER CALIBRATION)
+# ==============================================================================
+
+# --- SLAM/Map Constants ---
+MAP_SIZE_M = 4.0
+GRID_RESOLUTION_CM = 10
+GRID_SIZE = int(MAP_SIZE_M * 100 / GRID_RESOLUTION_CM)
+OCCUPANCY_THRESHOLD = 0.8  # Occupation probability threshold
+
+# --- Motor/Odometry Constants (CALIBRATE THESE!) ---
+MOTOR_PWM_MAX = 95
+FORWARD_CM_PER_SEC = 25.0    # Confirmed Calibration Value
+PIVOT_DEG_PER_SEC = 20.0
+GYRO_BIAS_Z = 1.076                # May be overwritten by calibrate_imu()
+
+# --- Confirmed Hardware Pin Definitions (RPi GPIO BCM Numbering) ---
+
+# 1. Motor Driver (L298N) Pins
+IN3, IN4, ENB = 4, 14, 18      # Left Motor
+IN1, IN2, ENA = 24, 23, 17    # Right Motor
+
+# 2. S-Lidar Unit Pins (ultrasonic + servo)
+SERVO_PIN = 12
+ULTRA_TRIG = 27
+ULTRA_ECHO = 22
+
+# 3. IMU (MPU-9250) Constants
+IMU_ADDR = 0x68
+I2C_BUS = 1
+PWR_MGMT_1 = 0x6B
+GYRO_XOUT_H = 0x43
+
+# ==============================================================================
+# 1. INITIALIZATION & SETUP
+# ==============================================================================
+
+# Global PWM and I2C instances
+pwm_left, pwm_right, pwm_servo = None, None, None
+imu_bus = None
+car_loc = None
+map_grid = None
+
+def setup_gpio():
+    """Configures GPIO mode, pins, and initializes PWM objects."""
+    global pwm_left, pwm_right, pwm_servo
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setwarnings(False)
+
+    # Setup outputs and inputs
+    GPIO.setup([IN3, IN4, ENB, IN1, IN2, ENA, ULTRA_TRIG, SERVO_PIN], GPIO.OUT)
+    GPIO.setup(ULTRA_ECHO, GPIO.IN)
+
+    # PWM: motors & servo
+    pwm_left = GPIO.PWM(ENB, 1000)
+    pwm_right = GPIO.PWM(ENA, 1000)
+    pwm_servo = GPIO.PWM(SERVO_PIN, 50)
+
+    pwm_left.start(0)
+    pwm_right.start(0)
+    pwm_servo.start(7.5)  # center position
+
+    # Ensure trigger low
+    GPIO.output(ULTRA_TRIG, False)
+    time.sleep(0.1)  # allow sensors/servo to stabilise
+    print("GPIO and PWM initialized.")
+
+
+def read_word_2c(adr):
+    """Utility to read two 8-bit registers as one 16-bit signed integer."""
+    high = imu_bus.read_byte_data(IMU_ADDR, adr)
+    low = imu_bus.read_byte_data(IMU_ADDR, adr + 1)
+    val = (high << 8) + low
+    if val >= 0x8000:
+        return -((65535 - val) + 1)
+    return val
+
+
+def setup_imu():
+    """Initializes the MPU-9250 via I2C."""
+    global imu_bus
+    try:
+        imu_bus = SMBus(I2C_BUS)
+        imu_bus.write_byte_data(IMU_ADDR, PWR_MGMT_1, 0)
+        print("MPU-9250 IMU successfully initialized.")
+        return True
+    except (FileNotFoundError, IOError) as e:
+        print(f"ERROR: Could not communicate with IMU at 0x{IMU_ADDR:x}. Details: {e}")
+        return False
+
+
+def get_gyro_z_rate():
+    """Reads and returns the raw Gyro Z-axis rate in deg/s (sensor units -> deg/s)."""
+    raw_z = read_word_2c(GYRO_XOUT_H + 4)
+    return raw_z / 131.0  # MPU-6500/MPU-9250 scale factor for default FS
+
+
+# ==============================================================================
+# 2. SENSOR & LOCALIZATION
+# ==============================================================================
+
+def calibrate_imu(samples=500):
+    """Measures average Gyro Z-axis reading while stationary to find bias."""
+    global GYRO_BIAS_Z
+    print("Calibrating IMU... Please keep the robot still.")
+    total_rate = 0.0
+    for _ in range(samples):
+        total_rate += get_gyro_z_rate()
+        time.sleep(0.005)
+    GYRO_BIAS_Z = total_rate / samples
+    print(f"Calibration Complete. Gyro Z Bias: {GYRO_BIAS_Z:.3f} deg/s")
+
+
+class CarLocalization:
+    def _init_(self):
+        self.x = 0.0
+        self.y = 0.0
+        self.heading = 0.0
+        self.last_imu_time = time.time()
+
+    def update_heading(self):
+        """Updates heading using bias-corrected gyro integration."""
+        current_time = time.time()
+        dt = current_time - self.last_imu_time
+        gyro_rate = get_gyro_z_rate() - GYRO_BIAS_Z
+        self.heading += gyro_rate * dt
+        # normalize to 0-360
+        self.heading %= 360
+        if self.heading < 0:
+            self.heading += 360
+        self.last_imu_time = current_time
+
+
+def get_distance(max_range_cm=400):
+    """Measures distance using HC-SR04 ultrasonic sensor (simple blocking call)."""
+    # trigger pulse
+    GPIO.output(ULTRA_TRIG, False)
+    time.sleep(0.00005)
+    GPIO.output(ULTRA_TRIG, True)
+    time.sleep(0.00001)
+    GPIO.output(ULTRA_TRIG, False)
+
+    timeout_start = time.time()
+    pulse_start = timeout_start
+    # wait for echo to go high
+    while GPIO.input(ULTRA_ECHO) == 0:
+        pulse_start = time.time()
+        if pulse_start - timeout_start > 0.1:
+            return max_range_cm
+
+    timeout_start = time.time()
+    pulse_end = timeout_start
+    # wait for echo to go low
+    while GPIO.input(ULTRA_ECHO) == 1:
+        pulse_end = time.time()
+        if pulse_end - timeout_start > 0.1:
+            return max_range_cm
+
+    pulse_duration = pulse_end - pulse_start
+    distance_cm = (pulse_duration * 34300) / 2.0
+    return round(min(distance_cm, max_range_cm), 1)
+
+
+def set_servo_angle(angle_degrees):
+    """Sets the servo motor to a specified angle (0 to 180 degrees)."""
+    # Typical duty range approx 2.5 - 12.5 for 0-180 on many servos
+    duty_cycle = (angle_degrees / 18.0) + 2.5
+    duty_cycle = max(2.5, min(12.5, duty_cycle))
+    pwm_servo.ChangeDutyCycle(duty_cycle)
+    time.sleep(0.06)  # small settling delay
+
+
+def perform_scan():
+    """Performs a 180-degree scan and returns a list of (angle, distance) tuples."""
+    scan_data = []
+    for angle in range(0, 181, 10):
+        set_servo_angle(angle)
+        # take multiple readings and use median to reject outliers
+        readings = [get_distance() for _ in range(3)]
+        median_distance = sorted(readings)[1]
+        scan_data.append((angle, median_distance))
+    set_servo_angle(90)
+    return scan_data
+
+
+# ==============================================================================
+# 3. MOTOR CONTROL & ODOMETRY
+# ==============================================================================
+
+def set_motor_speed(motor_pwm, speed_percent):
+    """Sets the motor's speed (PWM duty cycle)."""
+    actual_speed = min(speed_percent, MOTOR_PWM_MAX)
+    motor_pwm.ChangeDutyCycle(actual_speed)
+
+
+def stop_motors():
+    """Stops all motors."""
+    try:
+        pwm_left.ChangeDutyCycle(0)
+        pwm_right.ChangeDutyCycle(0)
+    except Exception:
+        pass
+
+
+def drive_forward(speed):
+    # Right Motor (M2): Forward (IN1=HIGH, IN2=LOW)
+    GPIO.output(IN1, GPIO.HIGH)
+    GPIO.output(IN2, GPIO.LOW)
+    # Left Motor (M1): Forward (IN3/IN4 may be reversed per wiring)
+    GPIO.output(IN3, GPIO.LOW)
+    GPIO.output(IN4, GPIO.HIGH)
+    set_motor_speed(pwm_right, speed)
+    set_motor_speed(pwm_left, speed)
+
+
+def drive_backward(speed):
+    GPIO.output(IN1, GPIO.LOW)
+    GPIO.output(IN2, GPIO.HIGH)
+    GPIO.output(IN3, GPIO.HIGH)
+    GPIO.output(IN4, GPIO.LOW)
+    set_motor_speed(pwm_right, speed)
+    set_motor_speed(pwm_left, speed)
+
+
+def move_distance_cm(distance_cm, speed=MOTOR_PWM_MAX):
+    """Drives the car a specific distance and updates localization (dead reckoning)."""
+    global car_loc
+    time_needed = abs(distance_cm) / FORWARD_CM_PER_SEC
+
+    if distance_cm > 0:
+        drive_forward(speed)
+    elif distance_cm < 0:
+        drive_backward(speed)
+    else:
+        return
+
+    # This is blocking - consider wheel encoders for precise control
+    time.sleep(time_needed)
+    stop_motors()
+
+    distance_m = distance_cm / 100.0
+    heading_rad = math.radians(car_loc.heading)
+    car_loc.x += distance_m * math.cos(heading_rad)
+    car_loc.y += distance_m * math.sin(heading_rad)
+
+
+def turn_angle_deg(angle_deg, speed=MOTOR_PWM_MAX):
+    """Pivots the car by a specific angle using IMU feedback."""
+    global car_loc
+    start_heading = car_loc.heading
+    target_heading = (start_heading + angle_deg) % 360
+    TOLERANCE = 2.0
+
+    if angle_deg > 0:  # Turn LEFT (Right FWD, Left REV)
+        GPIO.output(IN1, GPIO.HIGH)
+        GPIO.output(IN2, GPIO.LOW)
+        GPIO.output(IN3, GPIO.HIGH)
+        GPIO.output(IN4, GPIO.LOW)
+    elif angle_deg < 0:  # Turn RIGHT (Right REV, Left FWD)
+        GPIO.output(IN1, GPIO.LOW)
+        GPIO.output(IN2, GPIO.HIGH)
+        GPIO.output(IN3, GPIO.LOW)
+        GPIO.output(IN4, GPIO.HIGH)
+    else:
+        return
+
+    set_motor_speed(pwm_left, speed)
+    set_motor_speed(pwm_right, speed)
+
+    def heading_error(current, target):
+        error = target - current
+        if error > 180:
+            error -= 360
+        if error < -180:
+            error += 360
+        return error
+
+    start_time = time.time()
+    while abs(heading_error(car_loc.heading, target_heading)) > TOLERANCE:
+        car_loc.update_heading()
+        time.sleep(0.01)
+        if time.time() - start_time > 6.0:
+            print("Turn loop timed out!")
+            break
+    stop_motors()
+
+
+# ==============================================================================
+# 4. SLAM & PATHFINDING
+# ==============================================================================
+
+class OccupancyGrid:
+    def _init_(self, size, resolution_cm):
+        self.size = size
+        self.resolution_m = resolution_cm / 100.0
+        # initialize to 0.5 (unknown)
+        self.grid = np.full((size, size), 0.5, dtype=np.float32)
+        self.center_x = size // 2
+        self.center_y = size // 2
+
+    def to_grid_coords(self, x_m, y_m):
+        grid_x = int(round(x_m / self.resolution_m)) + self.center_x
+        grid_y = int(round(y_m / self.resolution_m)) + self.center_y
+        if 0 <= grid_x < self.size and 0 <= grid_y < self.size:
+            return grid_x, grid_y
+        return None, None
+
+
+def bresenham_like_line(grid_map, start_gx, start_gy, end_gx, end_gy, value):
+    """Marks obstacle at end_point and free space at start_point (simplified)."""
+    try:
+        grid_map.grid[end_gx, end_gy] = max(grid_map.grid[end_gx, end_gy], value)
+        grid_map.grid[start_gx, start_gy] = min(grid_map.grid[start_gx, start_gy], 0.1)
+    except IndexError:
+        pass
+
+
+def update_map(grid_map, car_loc, scan_data):
+    """Processes scan data to update the occupancy grid (mapping)."""
+    start_gx, start_gy = grid_map.to_grid_coords(car_loc.x, car_loc.y)
+    if start_gx is None:
+        return
+
+    for angle_deg, distance_cm in scan_data:
+        R_m = distance_cm / 100.0
+        # servo angle: 0-180 with 90 straight ahead
+        global_angle_deg = car_loc.heading + (angle_deg - 90.0)
+        global_angle_rad = math.radians(global_angle_deg)
+
+        X_obs = car_loc.x + R_m * math.cos(global_angle_rad)
+        Y_obs = car_loc.y + R_m * math.sin(global_angle_rad)
+
+        end_gx, end_gy = grid_map.to_grid_coords(X_obs, Y_obs)
+        if end_gx is not None:
+            bresenham_like_line(grid_map, start_gx, start_gy, end_gx, end_gy, 1.0)
+
+
+def h_cost(node_gx, node_gy, goal_gx, goal_gy):
+    """Euclidean distance heuristic (H) cost."""
+    return math.hypot(goal_gx - node_gx, goal_gy - node_gy)
+
+
+def reconstruct_path(came_from, current_node, map_grid):
+    """Reconstructs the path from the 'came_from' dictionary into meter coordinates."""
+    total_path = []
+    while current_node in came_from:
+        x_m = (current_node[0] - map_grid.center_x) * map_grid.resolution_m
+        y_m = (current_node[1] - map_grid.center_y) * map_grid.resolution_m
+        total_path.append((x_m, y_m))
+        current_node = came_from[current_node]
+    x_m = (current_node[0] - map_grid.center_x) * map_grid.resolution_m
+    y_m = (current_node[1] - map_grid.center_y) * map_grid.resolution_m
+    total_path.append((x_m, y_m))
+    return total_path[::-1]
+
+
+def find_path_astar(map_grid, car_loc, destination_x_m, destination_y_m):
+    """A* pathfinding implementation."""
+    start_gx, start_gy = map_grid.to_grid_coords(car_loc.x, car_loc.y)
+    goal_gx, goal_gy = map_grid.to_grid_coords(destination_x_m, destination_y_m)
+
+    if start_gx is None or goal_gx is None:
+        print("A* Error: Start or goal outside map bounds.")
+        return None
+
+    # If goal cell is clearly occupied, try adjacent cells or fail
+    if map_grid.grid[goal_gx, goal_gy] >= OCCUPANCY_THRESHOLD:
+        # check immediate neighbors for an open goal
+        open_found = False
+        for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+            nx, ny = goal_gx + dx, goal_gy + dy
+            if 0 <= nx < map_grid.size and 0 <= ny < map_grid.size:
+                if map_grid.grid[nx, ny] < OCCUPANCY_THRESHOLD:
+                    goal_gx, goal_gy = nx, ny
+                    open_found = True
+                    break
+        if not open_found:
+            print("A* Error: Goal is unreachable or too close to a wall.")
+            return None
+
+    start_node = (start_gx, start_gy)
+    goal_node = (goal_gx, goal_gy)
+
+    open_set = [(h_cost(start_gx, start_gy, goal_gx, goal_gy), 0.0, start_node)]
+    g_scores = {start_node: 0.0}
+    came_from = {}
+    visited = set()
+
+    while open_set:
+        current_f, current_g, current_node = heapq.heappop(open_set)
+        if current_node in visited:
+            continue
+        visited.add(current_node)
+
+        if current_node == goal_node:
+            return reconstruct_path(came_from, goal_node, map_grid)
+
+        cx, cy = current_node
+        for dx in [-1, 0, 1]:
+            for dy in [-1, 0, 1]:
+                if dx == 0 and dy == 0:
+                    continue
+                neighbor_gx, neighbor_gy = cx + dx, cy + dy
+                neighbor_node = (neighbor_gx, neighbor_gy)
+
+                if not (0 <= neighbor_gx < map_grid.size and 0 <= neighbor_gy < map_grid.size):
+                    continue
+                if map_grid.grid[neighbor_gx, neighbor_gy] >= OCCUPANCY_THRESHOLD:
+                    continue
+
+                movement_cost = 1.414 if abs(dx) + abs(dy) == 2 else 1.0
+                tentative_g_score = current_g + movement_cost
+
+                if tentative_g_score < g_scores.get(neighbor_node, float('inf')):
+                    came_from[neighbor_node] = current_node
+                    g_scores[neighbor_node] = tentative_g_score
+                    h = h_cost(neighbor_gx, neighbor_gy, goal_gx, goal_gy)
+                    f_score = tentative_g_score + h
+                    heapq.heappush(open_set, (f_score, tentative_g_score, neighbor_node))
+
+    print("A* Search Failed: No path found.")
+    return None
+
+
+def find_closest_unknown(map_grid, car_loc):
+    """Searches the grid for the closest unknown cell (0.5 probability)."""
+    start_gx, start_gy = map_grid.to_grid_coords(car_loc.x, car_loc.y)
+    if start_gx is None:
+        return None
+
+    min_dist_sq = float('inf')
+    best_unknown_node = None
+
+    search_radius = 40
+    gx_min = max(0, start_gx - search_radius)
+    gx_max = min(map_grid.size, start_gx + search_radius + 1)
+    gy_min = max(0, start_gy - search_radius)
+    gy_max = min(map_grid.size, start_gy + search_radius + 1)
+
+    for gx in range(gx_min, gx_max):
+        for gy in range(gy_min, gy_max):
+            if map_grid.grid[gx, gy] == 0.5:
+                dist_sq = (gx - start_gx) ** 2 + (gy - start_gy) ** 2
+                if dist_sq < min_dist_sq:
+                    min_dist_sq = dist_sq
+                    best_unknown_node = (gx, gy)
+
+    if best_unknown_node:
+        target_x_m = (best_unknown_node[0] - map_grid.center_x) * map_grid.resolution_m
+        target_y_m = (best_unknown_node[1] - map_grid.center_y) * map_grid.resolution_m
+        return target_x_m, target_y_m
+    return None
+
+
+def get_unknown_area(grid_map):
+    """Calculates the fraction of the map that is still unknown (0.5)."""
+    unknown_cells = np.sum(grid_map.grid == 0.5)
+    total_cells = grid_map.size * grid_map.size
+    return unknown_cells / total_cells
+
+
+def save_map_pil(grid_map, filename="map.png"):
+    """Saves the occupancy grid as a labeled PNG image using Pillow."""
+    try:
+        # Map 0.0 (free) -> white(255), 1.0 (occupied) -> black(0)
+        # We transpose so that x->width, y->height visually align with grid coords
+        img_array_grayscale = 255 - (grid_map.grid.T * 255).astype(np.uint8)
+        img = Image.fromarray(img_array_grayscale, 'L').convert('RGB')
+
+        draw = ImageDraw.Draw(img)
+        start_gx = grid_map.center_x
+        start_gy = grid_map.center_y
+
+        box_size = 2
+        # Draw visible RED marker for the robot start position
+        draw.rectangle(
+            [start_gx - box_size, start_gy - box_size, start_gx + box_size, start_gy + box_size],
+            fill=(255, 0, 0)
+        )
+
+        img.save(filename)
+        print(f"\n--- MAP SAVED ---")
+        print(f"Grid map saved to: {filename}")
+        print(f"Grid Size: {grid_map.size} x {grid_map.size}")
+        print(f"Start Index: ({start_gx}, {start_gy})")
+        print(f"Resolution: {grid_map.resolution_m * 100} cm/cell")
+        print("Use 'scp' to transfer the file and select your target coordinates.")
+    except ImportError:
+        print("\nERROR: Pillow (PIL) is required for map visualization.")
+        print("Install it using: 'sudo pip3 install Pillow'")
+    except Exception as e:
+        print(f"An error occurred during map saving: {e}")
+
+
+# ==============================================================================
+# 5. MAIN CONTROL LOOP UTILITIES
+# ==============================================================================
+
+def execute_path_step(path):
+    """Executes the first movement step on the calculated path (Turn then Drive)."""
+    global car_loc, map_grid
+
+    if len(path) < 2:
+        return False
+
+    next_x, next_y = path[1]
+    dx = next_x - car_loc.x
+    dy = next_y - car_loc.y
+    distance_to_target_m = math.hypot(dx, dy)
+
+    target_angle_rad = math.atan2(dy, dx)
+    target_angle_deg = math.degrees(target_angle_rad) % 360
+    angle_to_turn = target_angle_deg - car_loc.heading
+    if angle_to_turn > 180:
+        angle_to_turn -= 360
+    if angle_to_turn < -180:
+        angle_to_turn += 360
+
+    if abs(angle_to_turn) > 5:
+        turn_angle_deg(angle_to_turn)
+
+    # Move only up to one grid cell (in cm)
+    move_distance = min(distance_to_target_m, map_grid.resolution_m) * 100
+    move_distance_cm(move_distance)
+    return True
+
+
+def slam_loop(destination_x_m, destination_y_m):
+    """Sense -> Map -> Plan -> Act control loop for navigation."""
+    global car_loc, map_grid
+    while True:
+        print(f"\n--- SENSING. Heading: {car_loc.heading:.1f} ---")
+        scan_data = perform_scan()
+        update_map(map_grid, car_loc, scan_data)
+
+        distance_to_dest = math.hypot(destination_x_m - car_loc.x, destination_y_m - car_loc.y)
+        if distance_to_dest < map_grid.resolution_m * 1.5:
+            print(f"Goal Reached at ({car_loc.x:.2f}m, {car_loc.y:.2f}m)!")
+            break
+
+        print("--- PLANNING (A*) ---")
+        path = find_path_astar(map_grid, car_loc, destination_x_m, destination_y_m)
+
+        if path is None:
+            print(f"Pathfinding failed. Remaining distance: {distance_to_dest:.2f}m")
+            print("Trying turn-in-place to update map...")
+            turn_angle_deg(30)
+            continue
+
+        print(f"--- ACTING: Executing step to {path[1] if len(path) > 1 else path[0]} ---")
+        if not execute_path_step(path):
+            break
+
+        car_loc.update_heading()
+        time.sleep(0.5)
+
+
+def explore_environment(map_grid_local, car_loc_local, min_known_percent=0.85):
+    """Simple exploration until map coverage target is reached."""
+    print("--- STARTING EXPLORATION PHASE ---")
+    known_cells_target = map_grid_local.size * map_grid_local.size * min_known_percent
+
+    while np.sum(map_grid_local.grid != 0.5) < known_cells_target:
+        known_cells = np.sum(map_grid_local.grid != 0.5)
+        print(f"Known Map Coverage: {known_cells / (map_grid_local.size * map_grid_local.size) * 100:.1f}%")
+        update_map(map_grid_local, car_loc_local, perform_scan())
+
+        frontier_target = find_closest_unknown(map_grid_local, car_loc_local)
+        if frontier_target:
+            target_x_m, target_y_m = frontier_target
+            path = find_path_astar(map_grid_local, car_loc_local, target_x_m, target_y_m)
+            if path:
+                execute_path_step(path)
+            else:
+                print("Path blocked, turning 60 degrees to scan new area.")
+                turn_angle_deg(60)
+        else:
+            print("No accessible unknown area remaining. Exploration complete.")
+            break
+
+        car_loc_local.update_heading()
+        time.sleep(0.5)
+
+    print("--- EXPLORATION COMPLETE. Map built. ---")
+    stop_motors()
+    set_servo_angle(90)
+
+
+def main():
+    """Runs the Explore -> Map Save -> User Input -> Navigate cycle."""
+    try:
+        setup_gpio()
+
+        global car_loc, map_grid
+        car_loc = CarLocalization()
+
+        if setup_imu():
+            print("IMU ready for run")
+            # if user hasn't set a bias, calibrate - warn if GYRO_BIAS_Z non-zero
+            if abs(GYRO_BIAS_Z) < 1e-6:
+                calibrate_imu()
+        else:
+            print("IMU not available - continuing but heading updates will be absent.")
+
+        map_grid = OccupancyGrid(GRID_SIZE, GRID_RESOLUTION_CM)
+
+        # --- PHASE 1: EXPLORE AND MAP ---
+        explore_environment(map_grid, car_loc, min_known_percent=0.85)
+
+        # --- PHASE 2: MAP VISUALIZATION ---
+        map_filename = "final_map.png"
+        save_map_pil(map_grid, map_filename)
+
+        # --- PHASE 3: USER TARGET SELECTION ---
+        print("\n--- TARGET SELECTION ---")
+        while True:
+            try:
+                target_gx = int(input(f"Enter target GRID X index (0 to {map_grid.size-1}): "))
+                target_gy = int(input(f"Enter target GRID Y index (0 to {map_grid.size-1}): "))
+
+                if not (0 <= target_gx < map_grid.size and 0 <= target_gy < map_grid.size):
+                    print("Index is out of map bounds. Try again.")
+                    continue
+
+                if map_grid.grid[target_gx, target_gy] >= OCCUPANCY_THRESHOLD:
+                    print("Target cell is occupied or near a wall. Choose an open spot.")
+                    continue
+
+                break
+            except ValueError:
+                print("Invalid input. Please enter an integer.")
+            except Exception as e:
+                print(f"An unexpected error occurred during input: {e}")
+                sys.exit(1)
+
+        TARGET_X_M = (target_gx - map_grid.center_x) * map_grid.resolution_m
+        TARGET_Y_M = (target_gy - map_grid.center_y) * map_grid.resolution_m
+
+        print(f"\nUser Target Grid: ({target_gx}, {target_gy})")
+        print(f"Converted Target (Meters): ({TARGET_X_M:.2f}m, {TARGET_Y_M:.2f}m)")
+
+        # --- PHASE 4: NAVIGATION ---
+        print("--- STARTING NAVIGATION ---")
+        slam_loop(TARGET_X_M, TARGET_Y_M)
+
+        print("\nMISSION COMPLETE.")
+
+    except KeyboardInterrupt:
+        print("\nProgram interrupted by user.")
+    except Exception as e:
+        print(f"\nAn error occurred: {e}")
+    finally:
+        stop_motors()
+        GPIO.cleanup()
+        print("Cleanup complete. Program ended.")
+
+
+if _name_ == '_main_':
+    main()
